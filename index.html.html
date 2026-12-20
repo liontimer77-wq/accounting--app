@@ -1,0 +1,454 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1">
+<meta name="theme-color" content="#1e3a8a">
+<link rel="manifest" href="manifest.json">
+<title>نظام المحاسبة</title>
+<style>
+body{font-family:system-ui,Tahoma,sans-serif;margin:0;background:#f1f5f9;color:#0f172a}
+header{background:#1e3a8a;color:#fff;padding:12px;text-align:center;font-weight:bold}
+nav{display:flex;overflow-x:auto;background:#fff;border-bottom:1px solid #cbd5e1}
+nav button{flex:none;padding:12px 14px;border:0;background:none;font-size:15px;width:auto}
+nav button.active{color:#1e3a8a;border-bottom:3px solid #1e3a8a;font-weight:bold}
+main{padding:12px}
+.card{background:#fff;border-radius:12px;padding:12px;margin-bottom:12px;box-shadow:0 1px 3px #0001}
+input,select,button{font-size:16px;padding:10px;margin:4px 0;width:100%;box-sizing:border-box;border:1px solid #cbd5e1;border-radius:8px}
+button{background:#fff;cursor:pointer}
+button.primary{background:#1e3a8a;color:#fff;border:0}
+button.danger{background:#dc2626;color:#fff;border:0}
+td button,.line button{width:auto;padding:6px 10px;margin:2px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:6px;border-bottom:1px solid #e2e8f0}
+.num{text-align:left;direction:ltr}
+.ok{color:#15803d}.bad{color:#dc2626}
+.row{display:flex;gap:6px}.row>*{flex:1}
+.line{display:grid;grid-template-columns:2fr 1fr 1fr auto;gap:4px;align-items:center}
+.line input,.line select{margin:2px 0}
+.scroll{overflow-x:auto}
+.modal-bg{position:fixed;inset:0;background:#0008;display:none;align-items:center;justify-content:center;padding:12px;z-index:10}
+.modal-bg.show{display:flex}
+.modal{background:#fff;border-radius:12px;padding:16px;width:100%;max-width:480px;max-height:90vh;overflow:auto}
+label{display:block;font-size:14px;margin-bottom:6px}
+hr{border:0;border-top:1px dashed #cbd5e1}
+</style>
+</head>
+<body>
+<header>نظام المحاسبة التجارية</header>
+<nav id="nav"></nav>
+<main id="view"></main>
+
+<div class="modal-bg" id="modal"><div class="modal" id="modalBody"></div></div>
+
+<script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+<script>
+const TABS={journal:'قيد يومية',accounts:'الحسابات',tb:'ميزان المراجعة',fs:'القوائم المالية',data:'البيانات'};
+const TYPES={asset:'أصول',liability:'خصوم',equity:'حقوق ملكية',revenue:'إيرادات',expense:'مصاريف'};
+
+function defaultDb(){
+ return {
+  accounts:[
+   {code:'1000',name:'الصندوق',type:'asset'},
+   {code:'1100',name:'البنك',type:'asset'},
+   {code:'1200',name:'المخزون',type:'asset'},
+   {code:'2000',name:'الدائنون',type:'liability'},
+   {code:'3000',name:'رأس المال',type:'equity'},
+   {code:'4000',name:'المبيعات',type:'revenue'},
+   {code:'5000',name:'المشتريات',type:'expense'},
+   {code:'5100',name:'مصاريف عامة',type:'expense'}
+  ],
+  entries:[]
+ };
+}
+
+let db=JSON.parse(localStorage.getItem('acc')||'null')||defaultDb();
+let tab='journal';
+let draft=null;   // قيد جديد قيد الإدخال
+let ed=null;      // قيد يُعدَّل داخل النافذة المنبثقة
+
+const $=s=>document.querySelector(s);
+const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const fmt=n=>Number(n||0).toLocaleString('en-US',{minimumFractionDigits:2,maximumFractionDigits:2});
+const save=()=>localStorage.setItem('acc',JSON.stringify(db));
+const accOf=c=>db.accounts.find(a=>a.code===c);
+const today=()=>{const d=new Date();const p=n=>String(n).padStart(2,'0');return d.getFullYear()+'-'+p(d.getMonth()+1)+'-'+p(d.getDate());};
+const newDraft=()=>({date:today(),memo:'',lines:[{acc:'',dr:'',cr:''},{acc:'',dr:'',cr:''}]});
+draft=newDraft();
+
+function optsFor(sel){
+ return '<option value="">اختر الحساب</option>'+db.accounts.map(a=>
+  `<option value="${esc(a.code)}" ${a.code===sel?'selected':''}>${esc(a.code)} - ${esc(a.name)}</option>`).join('');
+}
+function typeOpts(sel){
+ return Object.entries(TYPES).map(([k,v])=>`<option value="${k}" ${k===sel?'selected':''}>${v}</option>`).join('');
+}
+function sums(lines){
+
+ return lines.reduce((s,l)=>({dr:s.dr+(+l.dr||0),cr:s.cr+(+l.cr||0)}),{dr:0,cr:0});
+}
+// مجموع المدين والدائن لكل حساب من كل القيود
+function sumsByAcc(){
+ const m={};
+ db.accounts.forEach(a=>m[a.code]={dr:0,cr:0});
+ db.entries.forEach(e=>e.lines.forEach(l=>{
+  if(!m[l.acc]) m[l.acc]={dr:0,cr:0};
+  m[l.acc].dr+=l.dr; m[l.acc].cr+=l.cr;
+ }));
+ return m;
+}
+// التحقق من صحة سطور القيد وإرجاع السطور النظيفة
+function cleanLines(lines){
+ const out=[];
+ for(const l of lines){
+  const dr=Math.round((+l.dr||0)*100)/100, cr=Math.round((+l.cr||0)*100)/100;
+  if(!l.acc && !dr && !cr) continue;
+  if(!l.acc) return {err:'اختر الحساب لكل سطر'};
+  if(dr<0||cr<0) return {err:'لا يجوز إدخال قيمة سالبة'};
+  if(dr&&cr) return {err:'السطر الواحد لا يكون مديناً ودائناً معاً'};
+  if(!dr&&!cr) return {err:'أدخل مبلغاً في كل سطر'};
+  out.push({acc:l.acc,dr,cr});
+ }
+ if(out.length<2) return {err:'القيد يحتاج سطرين على الأقل'};
+ const t=sums(out);
+ if(Math.abs(t.dr-t.cr)>0.001) return {err:`القيد غير متوازن: مدين ${fmt(t.dr)} / دائن ${fmt(t.cr)}`};
+ return {lines:out};
+}
+
+/* ---------- التنقل ---------- */
+function nav(){
+ $('#nav').innerHTML=Object.entries(TABS).map(([k,v])=>
+  `<button class="${k===tab?'active':''}" onclick="go('${k}')">${v}</button>`).join('');
+}
+function go(t){ tab=t; render(); }
+function render(){
+ nav();
+ const views={journal,accounts,tb,fs,data};
+ $('#view').innerHTML=views[tab]();
+}
+
+/* ---------- النافذة المنبثقة ---------- */
+function openModal(html){
+ $('#modalBody').innerHTML=html;
+ $('#modal').classList.add('show');
+}
+function closeModal(){
+ $('#modal').classList.remove('show');
+ $('#modalBody').innerHTML='';
+ ed=null;
+}
+
+/* ---------- سطور القيد (مشتركة بين الجديد والتعديل) ---------- */
+// src: 'd' للقيد الجديد، 'e' للقيد المعدَّل
+function rowsHTML(src){
+ const L=src==='d'?draft.lines:ed.lines;
+ return L.map((l,i)=>`
+  <div class="line">
+   <select onchange="setF('${src}',${i},'acc',this.value)">${optsFor(l.acc)}</select>
+   <input type="number" step="0.01" min="0" placeholder="مدين" value="${esc(l.dr||'')}" oninput="setF('${src}',${i},'dr',this.value)">
+   <input type="number" step="0.01" min="0" placeholder="دائن" value="${esc(l.cr||'')}" oninput="setF('${src}',${i},'cr',this.value)">
+   <button class="danger" onclick="delLine('${src}',${i})">✕</button>
+  </div>`).join('');
+}
+function setF(src,i,f,v){
+ const L=src==='d'?draft.lines:ed.lines;
+ L[i][f]=v; // لا نعيد الرسم هنا حتى لا يفقد الحقل التركيز
+}
+function addLine(src){
+ if(src==='d'){ draft.lines.push({acc:'',dr:'',cr:''}); render(); }
+ else { ed.lines.push({acc:'',dr:'',cr:''}); drawEdit(); }
+}
+function delLine(src,i){
+ if(src==='d'){ draft.lines.splice(i,1); render(); }
+ else { ed.lines.splice(i,1); drawEdit(); }
+}
+
+/* ---------- قيد اليومية ---------- */
+function journal(){
+ const t=sums(draft.lines);
+ return `
+ <div class="card">
+  <h3>قيد يومية جديد</h3>
+  <div class="row">
+   <label>التاريخ<input type="date" value="${esc(draft.date)}" onchange="draft.date=this.value"></label>
+   <label>البيان<input value="${esc(draft.memo)}" placeholder="وصف القيد" oninput="draft.memo=this.value"></label>
+  </div>
+  ${rowsHTML('d')}
+  <button onclick="addLine('d')">+ إضافة سطر</button>
+  <p><b>الإجمالي:</b> مدين <span class="num">${fmt(t.dr)}</span>   دائن <span class="num">${fmt(t.cr)}</span></p>
+  <button class="primary" onclick="saveDraft()">حفظ القيد</button>
+  <button onclick="draft=newDraft();render()">تفريغ</button>
+ </div>
+ <div class="card">
+  <h3>القيود المسجلة (${db.entries.length})</h3>
+  <div class="scroll">${entriesTable()}</div>
+ </div>`;
+}
+function entriesTable(){
+ if(!db.entries.length) return '<p>لا توجد قيود بعد.</p>';
+ const rows=[...db.entries].sort((a,b)=>b.date.localeCompare(a.date)||b.id-a.id).map(e=>{
+  const t=sums(e.lines).dr;
+  return `<tr>
+   <td>${esc(e.date)}</td>
+   <td>${esc(e.memo)}</td>
+   <td class="num">${fmt(t)}</td>
+   <td>
+    <button onclick="editEntry(${e.id})">تعديل</button>
+    <button class="danger" onclick="deleteEntry(${e.id})">حذف</button>
+   </td>
+  </tr>`;
+ }).join('');
+ 
+  return `<table><tr><th>التاريخ</th><th>البيان</th><th>المبلغ</th><th>إجراء</th></tr>${rows}</table>`;
+}
+function saveDraft(){
+ if(!draft.date) return alert('أدخل التاريخ');
+ const r=cleanLines(draft.lines);
+ if(r.err) return alert(r.err);
+ db.entries.push({id:Date.now(),date:draft.date,memo:draft.memo.trim(),lines:r.lines});
+ save();
+ draft=newDraft();
+ render();
+}
+function editEntry(id){
+ const e=db.entries.find(x=>x.id===id);
+ if(!e) return;
+ ed={id:e.id,date:e.date,memo:e.memo,lines:e.lines.map(l=>({acc:l.acc,dr:l.dr||'',cr:l.cr||''}))};
+ drawEdit();
+}
+function drawEdit(){
+ openModal(`
+  <h3>تعديل القيد</h3>
+  <label>التاريخ<input type="date" value="${esc(ed.date)}" onchange="ed.date=this.value"></label>
+  <label>البيان<input value="${esc(ed.memo)}" oninput="ed.memo=this.value"></label>
+  ${rowsHTML('e')}
+  <button onclick="addLine('e')">+ إضافة سطر</button>
+  <p>
+   <button class="primary" onclick="saveEdit()">حفظ التعديل</button>
+   <button onclick="closeModal()">إلغاء</button>
+  </p>`);
+}
+function saveEdit(){
+ if(!ed.date) return alert('أدخل التاريخ');
+ const r=cleanLines(ed.lines);
+ if(r.err) return alert(r.err);
+ const e=db.entries.find(x=>x.id===ed.id);
+ if(!e) return;
+ Object.assign(e,{date:ed.date,memo:ed.memo.trim(),lines:r.lines});
+ save();
+ closeModal();
+ render();
+}
+function deleteEntry(id){
+ if(!confirm('حذف هذا القيد نهائياً؟')) return;
+ const i=db.entries.findIndex(x=>x.id===id);
+ if(i>=0) db.entries.splice(i,1);
+ save();
+ render();
+}
+
+/* ---------- الحسابات ---------- */
+function accounts(){
+ return `
+ <div class="card">
+  <h3>إضافة حساب</h3>
+  <div class="row">
+   <input id="n_code" placeholder="الرمز" inputmode="numeric">
+   <input id="n_name" placeholder="اسم الحساب">
+  </div>
+  <select id="n_type">${typeOpts('asset')}</select>
+  <button class="primary" onclick="addAccount()">إضافة الحساب</button>
+ </div>
+ <div class="card">
+  <h3>دليل الحسابات</h3>
+  <div class="scroll">${accountsTable()}</div>
+ </div>`;
+}
+function accountsTable(){
+ const rows=db.accounts.map(a=>`<tr>
+   <td>${esc(a.code)}</td>
+   <td>${esc(a.name)}</td>
+   <td>${esc(TYPES[a.type]||a.type)}</td>
+   <td>
+    <button onclick="editAccount('${esc(a.code)}')">تعديل</button>
+    <button class="danger" onclick="deleteAccount('${esc(a.code)}')">حذف</button>
+   </td>
+  </tr>`).join('');
+ return `<table><tr><th>الرمز</th><th>الاسم</th><th>النوع</th><th>إجراء</th></tr>${rows}</table>`;
+}
+function addAccount(){
+ const code=$('#n_code').value.trim();
+ const name=$('#n_name').value.trim();
+ const type=$('#n_type').value;
+ if(!code||!name) return alert('الرمز والاسم مطلوبان');
+ if(accOf(code)) return alert('هذا الرمز مستخدم من قبل');
+ db.accounts.push({code,name,type});
+ db.accounts.sort((a,b)=>a.code.localeCompare(b.code,'en',{numeric:true}));
+ save();
+ render();
+}
+function editAccount(code){
+ const a=accOf(code);
+ if(!a) return;
+ openModal(`
+  <h3>تعديل الحساب ${esc(code)}</h3>
+  <label>الاسم<input id="a_name" value="${esc(a.name)}"></label>
+  <label>النوع<select id="a_type">${typeOpts(a.type)}</select></label>
+  <p><small>الرمز لا يُعدَّل لأنه مرتبط بالقيود.</small></p>
+  <p>
+   <button class="primary" onclick="saveAccount('${esc(code)}')">حفظ</button>
+   <button onclick="closeModal()">إلغاء</button>
+  </p>`);
+}
+function saveAccount(code){
+ const a=accOf(code);
+ if(!a) return;
+ const name=$('#a_name').value.trim();
+ if(!name) return alert('الاسم مطلوب');
+ a.name=name;
+ a.type=$('#a_type').value;
+ save();
+ closeModal();
+ render();
+}
+function deleteAccount(code){
+ const used=db.entries.some(e=>e.lines.some(l=>l.acc===code));
+ if(used) return alert('لا يمكن حذف حساب مستخدم في قيود. احذف القيود المرتبطة به أولاً.');
+ if(!confirm('حذف الحساب '+code+'؟')) return;
+ const i=db.accounts.findIndex(a=>a.code===code);
+ if(i>=0) db.accounts.splice(i,1);
+ save();
+ render();
+}
+
+/* ---------- ميزان المراجعة ---------- */
+function tb(){
+ const m=sumsByAcc();
+ let TD=0,TC=0;
+ const rows=db.accounts.map(a=>{
+  const s=m[a.code]||{dr:0,cr:0};
+  const net=s.dr-s.cr;
+  const d=net>0?net:0, c=net<0?-net:0;
+  TD+=d; TC+=c;
+  
+    return `<tr><td>${esc(a.code)}</td><td>${esc(a.name)}</td><td class="num">${fmt(d)}</td><td class="num">${fmt(c)}</td></tr>`;
+ }).join('');
+ const ok=Math.abs(TD-TC)<0.001;
+ return `
+ <div class="card">
+  <h3>ميزان المراجعة</h3>
+  <div class="scroll"><table>
+   <tr><th>الرمز</th><th>الحساب</th><th>مدين</th><th>دائن</th></tr>
+   ${rows}
+   <tr><th colspan="2">الإجمالي</th><th class="num">${fmt(TD)}</th><th class="num">${fmt(TC)}</th></tr>
+  </table></div>
+  <p class="${ok?'ok':'bad'}">${ok?'الميزان متوازن':'الميزان غير متوازن'}</p>
+ </div>`;
+}
+
+/* ---------- القوائم المالية ---------- */
+function fs(){
+ const m=sumsByAcc();
+ // الأصول والمصاريف رصيدها مدين، والباقي رصيده دائن
+ const bal=a=>{
+  const s=m[a.code]||{dr:0,cr:0};
+  return (a.type==='asset'||a.type==='expense')?s.dr-s.cr:s.cr-s.dr;
+ };
+ const of=t=>db.accounts.filter(a=>a.type===t);
+ const sum=t=>of(t).reduce((s,a)=>s+bal(a),0);
+ const rows=t=>of(t).map(a=>`<tr><td>${esc(a.name)}</td><td class="num">${fmt(bal(a))}</td></tr>`).join('')||'<tr><td colspan="2">لا توجد حسابات</td></tr>';
+
+ const rev=sum('revenue'), exp=sum('expense'), net=rev-exp;
+ const assets=sum('asset'), liab=sum('liability'), eq=sum('equity')+net;
+ const balanced=Math.abs(assets-(liab+eq))<0.001;
+
+ return `
+ <div class="card">
+  <h3>قائمة الدخل</h3>
+  <table>
+   <tr><th colspan="2">الإيرادات</th></tr>${rows('revenue')}
+   <tr><th>إجمالي الإيرادات</th><th class="num">${fmt(rev)}</th></tr>
+   <tr><th colspan="2">المصاريف</th></tr>${rows('expense')}
+   <tr><th>إجمالي المصاريف</th><th class="num">${fmt(exp)}</th></tr>
+   <tr><th>${net>=0?'صافي الربح':'صافي الخسارة'}</th><th class="num ${net>=0?'ok':'bad'}">${fmt(net)}</th></tr>
+  </table>
+ </div>
+ <div class="card">
+  <h3>قائمة المركز المالي</h3>
+  <table>
+   <tr><th colspan="2">الأصول</th></tr>${rows('asset')}
+   <tr><th>إجمالي الأصول</th><th class="num">${fmt(assets)}</th></tr>
+   <tr><th colspan="2">الخصوم</th></tr>${rows('liability')}
+   <tr><th>إجمالي الخصوم</th><th class="num">${fmt(liab)}</th></tr>
+   <tr><th colspan="2">حقوق الملكية</th></tr>${rows('equity')}
+   <tr><th>صافي الربح/الخسارة للفترة</th><th class="num">${fmt(net)}</th></tr>
+   <tr><th>إجمالي الخصوم وحقوق الملكية</th><th class="num">${fmt(liab+eq)}</th></tr>
+  </table>
+  <p class="${balanced?'ok':'bad'}">${balanced?'الميزانية متوازنة':'الميزانية غير متوازنة'}</p>
+ </div>`;
+}
+
+/* ---------- البيانات ---------- */
+function data(){
+ return `
+ <div class="card">
+  <h3>تصدير</h3>
+  <button class="primary" onclick="exportJson()">تصدير نسخة احتياطية (JSON)</button>
+  <button onclick="exportXlsx()">تصدير اليومية إلى Excel</button>
+ </div>
+ <div class="card">
+  <h3>استيراد</h3>
+  <p><small>يستبدل الاستيراد البيانات الحالية.</small></p>
+  <input type="file" accept="application/json" onchange="importJson(this)">
+ </div>
+ <div class="card">
+  <h3>إعادة الضبط</h3>
+  <button class="danger" onclick="resetAll()">حذف كل البيانات</button>
+ </div>`;
+}
+function exportJson(){
+ const url=URL.createObjectURL(new Blob([JSON.stringify(db,null,2)],{type:'application/json'}));
+ const a=document.createElement('a');
+ a.href=url; a.download='accounts-backup.json';
+ a.click();
+ URL.revokeObjectURL(url);
+}
+function exportXlsx(){
+ if(typeof XLSX==='undefined') return alert('مكتبة Excel لم تُحمَّل. تحقق من الاتصال بالإنترنت.');
+ const wb=XLSX.utils.book_new();
+ const rows=[['التاريخ','البيان','الرمز','الحساب','مدين','دائن']];
+ db.entries.forEach(e=>e.lines.forEach(l=>{
+  rows.push([e.date,e.memo,l.acc,accOf(l.acc)?accOf(l.acc).name:'',l.dr,l.cr]);
+ }));
+ XLSX.utils.book_append_sheet(wb,XLSX.utils.aoa_to_sheet(rows),'اليومية');
+ XLSX.writeFile(wb,'accounting.xlsx');
+}
+function importJson(input){
+ const f=input.files[0];
+ if(!f) return;
+ const rd=new FileReader();
+ rd.onload=()=>{
+  try{
+   const d=JSON.parse(rd.result);
+   if(!Array.isArray(d.accounts)||!Array.isArray(d.entries)) throw new Error('bad');
+   if(!confirm('سيتم استبدال البيانات الحالية. متابعة؟')) return;
+   db=d; save(); alert('تم الاستيراد'); render();
+  }catch{
+   alert('الملف غير صالح');
+  }
+ };
+ rd.readAsText(f);
+}
+
+function resetAll(){
+ if(!confirm('حذف كل البيانات نهائياً؟')) return;
+ db=defaultDb(); save(); draft=newDraft(); render();
+}
+
+/* ---------- التشغيل ---------- */
+$('#modal').addEventListener('click',e=>{ if(e.target.id==='modal') closeModal(); });
+render();
+if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
+</script>
+</body>
+</html>
